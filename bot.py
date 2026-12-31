@@ -112,9 +112,6 @@ def supabase_request(method, table, params=None, data=None):
 
 
 def init_db():
-    # Supabase Tables ಈಗಾಗಲೇ SQL Editorನಲ್ಲಿ ರಚಿಸಲಾಗಿದೆ.
-    # ಇಲ್ಲಿ ಸಂಪರ್ಕವನ್ನು ಪರೀಕ್ಷಿಸಲಾಗುತ್ತದೆ.
-
     supabase_request(
         "GET",
         "users",
@@ -269,36 +266,25 @@ def remove_start_message(chat_id, message_id):
     )
 
 
-# ================= VIP 24 HOUR LIMIT =================
+# ================= VIP 5 HOUR LIMIT =================
 
 def claim_vip_slot(user_id):
     now = int(time.time())
 
-    rows = supabase_request(
-        "GET",
-        "vip_user_limits",
-        params={
-            "select": "last_sent_at",
-            "user_id": f"eq.{user_id}"
-        }
-    )
-
-    if rows:
-        last_sent_at = rows[0]["last_sent_at"]
-
-        if now - last_sent_at < VIP_COOLDOWN_SECONDS:
-            return None
-
-    supabase_request(
+    result = supabase_request(
         "POST",
-        "vip_user_limits",
+        "rpc/claim_vip_slot",
         data={
-            "user_id": user_id,
-            "last_sent_at": now
+            "p_user_id": user_id,
+            "p_now": now,
+            "p_cooldown": VIP_COOLDOWN_SECONDS
         }
     )
 
-    return now
+    if result is None:
+        return None
+
+    return int(result)
 
 
 def release_vip_slot(user_id, claim_time):
@@ -370,6 +356,7 @@ async def vip_delete_worker(application):
                         chat_id=chat_id,
                         message_id=message_id
                     )
+
                     remove_start_message(chat_id, message_id)
 
                     logger.info(
@@ -626,7 +613,7 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = request.from_user
     channel = request.chat
 
-    # ================= VIP 24 HOUR CHECK =================
+    # ================= VIP 5 HOUR CHECK =================
 
     claim_time = claim_vip_slot(user.id)
 
@@ -674,7 +661,7 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             logger.info(
                 "VIP PERSONAL MESSAGE SENT: User %s | Channel %s | "
-                "One message per 24 hours | Delete after 24 hours",
+                "One message per 5 hours | Delete after 5 hours",
                 user.id,
                 channel.id
             )
@@ -691,7 +678,7 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         logger.info(
             "VIP MESSAGE SKIPPED: User %s already received VIP message "
-            "within the last 24 hours.",
+            "within the last 5 hours.",
             user.id
         )
 
