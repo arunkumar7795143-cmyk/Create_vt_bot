@@ -37,7 +37,6 @@ SHARE_CHANNEL_LINK = "https://t.me/+N1Vh2XFTsf9hYmZl"
 VIP_DELETE_SECONDS = 24 * 60 * 60
 VIP_COOLDOWN_SECONDS = 24 * 60 * 60
 
-# Start message delete after 10 minutes
 START_DELETE_SECONDS = 10 * 60
 
 logging.basicConfig(
@@ -304,7 +303,6 @@ async def vip_delete_worker(application):
 
     while True:
         try:
-            # Start messages: 10 minutes
             due_start_messages = get_due_start_messages()
 
             for chat_id, message_id in due_start_messages:
@@ -331,7 +329,6 @@ async def vip_delete_worker(application):
                         message_id
                     )
 
-            # VIP messages: 24 hours
             due_vip_messages = get_due_vip_messages()
 
             for chat_id, message_id in due_vip_messages:
@@ -570,6 +567,77 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = request.from_user
     channel = request.chat
 
+    # ================= VIP 24 HOUR CHECK =================
+
+    claim_time = claim_vip_slot(user.id)
+
+    if claim_time is not None:
+
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "🔵First Link Next Button Click🔵🔓",
+                    url=FINAL_BUTTON_LINK
+                )
+            ]
+        ])
+
+        first_name = user.first_name or "Friend"
+
+        vip_message = (
+            f"🎉 Hello {first_name}! 👋\n\n"
+            " WELCOME TO OUR CHANNEL FAMILY 🌟\n"
+            "🔵━━━━━━━━━━━━━━━━━━━━🔵\n\n"
+            "Join Two Channel Link And Next Click Button\n\n"
+            "you 👉👉Click /start button👈👈\n\n"
+            "ಎರಡು ಚಾನೆಲ್ ಗೆ ಫಸ್ಟ್ ಜಾಯಿನ್ ಆಗಿ ಆಮೇಲೆ ಬಟನ್ ಕ್ಲಿಕ್ ಮಾಡಿ\n\n"
+            "📢 CHANNEL 1\n"
+            f"{CHANNEL_1_LINK}\n"
+            f"{CHANNEL_1_LINK}\n\n"
+            "📢 CHANNEL 2\n"
+            f"{CHANNEL_2_LINK}\n"
+            f"{CHANNEL_2_LINK}\n\n"
+            "🔵━━━━━━━━━━━━━━━━━━━━🔵\n\n"
+        )
+
+        try:
+            sent_vip = await context.bot.send_message(
+                chat_id=request.user_chat_id,
+                text=vip_message,
+                reply_markup=keyboard,
+                disable_web_page_preview=True
+            )
+
+            save_vip_message(
+                sent_vip.chat_id,
+                sent_vip.message_id
+            )
+
+            logger.info(
+                "VIP PERSONAL MESSAGE SENT: User %s | Channel %s | "
+                "One message per 24 hours | Delete after 24 hours",
+                user.id,
+                channel.id
+            )
+
+        except TelegramError:
+            release_vip_slot(user.id, claim_time)
+
+            logger.warning(
+                "Approved user %s, but personal message failed. "
+                "VIP limit released.",
+                user.id
+            )
+
+    else:
+        logger.info(
+            "VIP MESSAGE SKIPPED: User %s already received VIP message "
+            "within the last 24 hours.",
+            user.id
+        )
+
+    # ================= AUTO APPROVE =================
+
     try:
         await context.bot.approve_chat_join_request(
             chat_id=channel.id,
@@ -587,77 +655,6 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.exception(
             "Auto approval failed: Channel %s",
             channel.id
-        )
-        return
-
-    # ================= VIP 24 HOUR CHECK =================
-
-    claim_time = claim_vip_slot(user.id)
-
-    if claim_time is None:
-        logger.info(
-            "VIP MESSAGE SKIPPED: User %s already received VIP message "
-            "within the last 24 hours.",
-            user.id
-        )
-        return
-
-    # ================= VIP PERSONAL MESSAGE =================
-
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(
-                "🔵First Link Next Button Click🔵🔓",
-                url=FINAL_BUTTON_LINK
-            )
-        ]
-    ])
-
-    first_name = user.first_name or "Friend"
-
-    vip_message = (
-        f"🎉 Hello {first_name}! 👋\n\n"
-        " WELCOME TO OUR CHANNEL FAMILY 🌟\n"
-        "🔵━━━━━━━━━━━━━━━━━━━━🔵\n\n"
-        "Join Two Channel Link And Next Click Button\n\n"
-        "you 👉👉Click /start button👈👈\n\n"
-        "ಎರಡು ಚಾನೆಲ್ ಗೆ ಫಸ್ಟ್ ಜಾಯಿನ್ ಆಗಿ ಆಮೇಲೆ ಬಟನ್ ಕ್ಲಿಕ್ ಮಾಡಿ\n\n"
-        "📢 CHANNEL 1\n"
-        f"{CHANNEL_1_LINK}\n"
-        f"{CHANNEL_1_LINK}\n\n"
-        "📢 CHANNEL 2\n"
-        f"{CHANNEL_2_LINK}\n"
-        f"{CHANNEL_2_LINK}\n\n"
-        "🔵━━━━━━━━━━━━━━━━━━━━🔵\n\n"
-    )
-
-    try:
-        sent_vip = await context.bot.send_message(
-            chat_id=user.id,
-            text=vip_message,
-            reply_markup=keyboard,
-            disable_web_page_preview=True
-        )
-
-        save_vip_message(
-            user.id,
-            sent_vip.message_id
-        )
-
-        logger.info(
-            "VIP PERSONAL MESSAGE SENT: User %s | Channel %s | "
-            "One message per 24 hours | Delete after 24 hours",
-            user.id,
-            channel.id
-        )
-
-    except TelegramError:
-        release_vip_slot(user.id, claim_time)
-
-        logger.warning(
-            "Approved user %s, but personal message failed. "
-            "VIP limit released. User may need to start the bot.",
-            user.id
         )
 
 
