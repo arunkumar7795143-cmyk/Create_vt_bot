@@ -4,6 +4,7 @@ import sqlite3
 import asyncio
 import logging
 import threading
+import requests
 
 from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -18,6 +19,9 @@ from telegram.ext import (
 # ================= CONFIG =================
 
 TOKEN = os.getenv("BOT_TOKEN")
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
 
 ADMIN_USER_IDS = {8751639413}
 
@@ -34,8 +38,8 @@ FINAL_BUTTON_LINK = "https://t.me/+kMgi2DapdGswNjc1"
 
 SHARE_CHANNEL_LINK = "https://t.me/+N1Vh2XFTsf9hYmZl"
 
-VIP_DELETE_SECONDS = 24 * 60 * 60
-VIP_COOLDOWN_SECONDS = 24 * 60 * 60
+VIP_DELETE_SECONDS = 5 * 60 * 60
+VIP_COOLDOWN_SECONDS = 5 * 60 * 60
 
 START_DELETE_SECONDS = 10 * 60
 
@@ -73,85 +77,153 @@ def start_web_server():
     )
 
 
-# ================= DATABASE =================
+# ================= SUPABASE DATABASE =================
 
-def db():
-    con = sqlite3.connect(DB_FILE, timeout=30)
-    con.execute("PRAGMA busy_timeout=30000")
-    return con
+def supabase_request(method, table, params=None, data=None):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError(
+            "SUPABASE_URL ಅಥವಾ SUPABASE_SERVICE_ROLE_KEY Render Environmentನಲ್ಲಿ ಇಲ್ಲ."
+        )
+
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates,return=minimal"
+    }
+
+    response = requests.request(
+        method,
+        url,
+        headers=headers,
+        params=params,
+        json=data,
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    if response.text:
+        return response.json()
+
+    return None
 
 
 def init_db():
-    con = db()
-    con.execute("PRAGMA journal_mode=WAL")
+    # Supabase Tables ಈಗಾಗಲೇ SQL Editorನಲ್ಲಿ ರಚಿಸಲಾಗಿದೆ.
+    # ಇಲ್ಲಿ ಸಂಪರ್ಕವನ್ನು ಪರೀಕ್ಷಿಸಲಾಗುತ್ತದೆ.
 
-    cur = con.cursor()
+    supabase_request(
+        "GET",
+        "users",
+        params={"select": "user_id", "limit": "1"}
+    )
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            first_name TEXT
-        )
-    """)
+    logger.info("SUPABASE DATABASE CONNECTED SUCCESSFULLY")
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS vip_messages (
-            chat_id INTEGER,
-            message_id INTEGER,
-            delete_at INTEGER,
-            PRIMARY KEY (chat_id, message_id)
-        )
-    """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS vip_user_limits (
-            user_id INTEGER PRIMARY KEY,
-            last_sent_at INTEGER NOT NULL
-        )
-    """)
+# ================= OLD SQLITE DATA MIGRATION =================
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS start_messages (
-            chat_id INTEGER,
-            message_id INTEGER,
-            delete_at INTEGER,
-            PRIMARY KEY (chat_id, message_id)
-        )
-    """)
+def migrate_old_sqlite_data():
+    if not os.path.exists(DB_FILE):
+        logger.info("OLD SQLITE DATABASE NOT FOUND. SKIPPING MIGRATION.")
+        return
 
-    con.commit()
-    con.close()
+    try:
+        con = sqlite3.connect(DB_FILE)
 
+        tables = [
+            "users",
+            "vip_messages",
+            "vip_user_limits",
+            "start_messages"
+        ]
+
+        for table in tables:
+            try:
+                rows = con.execute(
+                    f"SELECT * FROM {table}"
+                ).fetchall()
+
+                if not rows:
+                    continue
+
+                columns = [
+                    item[1]
+                    for item in con.execute(
+                        f"PRAGMA table_info({table})"
+                    ).fetchall()
+                ]
+
+                records = [
+                    dict(zip(columns, row))
+                    for row in rows
+                ]
+
+                supabase_request(
+                    "POST",
+                    table,
+                    data=records
+                )
+
+                logger.info(
+                    "OLD SQLITE DATA MIGRATED: %s | %s records",
+                    table,
+                    len(records)
+                )
+
+            except Exception:
+                logger.exception(
+                    "SQLITE MIGRATION FAILED: %s",
+                    table
+                )
+                raise
+
+        con.close()
+
+        logger.info("OLD SQLITE DATA MIGRATION COMPLETED")
+
+    except Exception:
+        logger.exception("OLD SQLITE MIGRATION ERROR")
+        raise
+
+
+# ================= USER DATABASE =================
 
 def save_user(user):
     if not user or user.is_bot:
         return
 
-    con = db()
-    con.execute(
-        "INSERT OR REPLACE INTO users(user_id,first_name) VALUES (?,?)",
-        (user.id, user.first_name or "")
+    supabase_request(
+        "POST",
+        "users",
+        data={
+            "user_id": user.id,
+            "first_name": user.first_name or ""
+        }
     )
-    con.commit()
-    con.close()
 
 
 def get_user_ids():
-    con = db()
-    rows = con.execute(
-        "SELECT user_id FROM users"
-    ).fetchall()
-    con.close()
-    return [row[0] for row in rows]
+    rows = supabase_request(
+        "GET",
+        "users",
+        params={"select": "user_id"}
+    )
+
+    return [row["user_id"] for row in rows]
 
 
 def user_count():
-    con = db()
-    count = con.execute(
-        "SELECT COUNT(*) FROM users"
-    ).fetchone()[0]
-    con.close()
-    return count
+    rows = supabase_request(
+        "GET",
+        "users",
+        params={"select": "user_id"}
+    )
+
+    return len(rows)
 
 
 # ================= START MESSAGE DELETE =================
@@ -159,96 +231,85 @@ def user_count():
 def save_start_message(chat_id, message_id):
     delete_at = int(time.time()) + START_DELETE_SECONDS
 
-    con = db()
-    con.execute(
-        """
-        INSERT OR REPLACE INTO start_messages
-        (chat_id, message_id, delete_at)
-        VALUES (?, ?, ?)
-        """,
-        (chat_id, message_id, delete_at)
+    supabase_request(
+        "POST",
+        "start_messages",
+        data={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "delete_at": delete_at
+        }
     )
-    con.commit()
-    con.close()
 
 
 def get_due_start_messages():
-    con = db()
-    rows = con.execute(
-        """
-        SELECT chat_id, message_id
-        FROM start_messages
-        WHERE delete_at <= ?
-        """,
-        (int(time.time()),)
-    ).fetchall()
-    con.close()
-    return rows
+    rows = supabase_request(
+        "GET",
+        "start_messages",
+        params={
+            "select": "chat_id,message_id",
+            "delete_at": f"lte.{int(time.time())}"
+        }
+    )
+
+    return [
+        (row["chat_id"], row["message_id"])
+        for row in rows
+    ]
 
 
 def remove_start_message(chat_id, message_id):
-    con = db()
-    con.execute(
-        """
-        DELETE FROM start_messages
-        WHERE chat_id=? AND message_id=?
-        """,
-        (chat_id, message_id)
+    supabase_request(
+        "DELETE",
+        "start_messages",
+        params={
+            "chat_id": f"eq.{chat_id}",
+            "message_id": f"eq.{message_id}"
+        }
     )
-    con.commit()
-    con.close()
 
 
 # ================= VIP 24 HOUR LIMIT =================
 
 def claim_vip_slot(user_id):
     now = int(time.time())
-    con = db()
 
-    try:
-        con.execute("BEGIN IMMEDIATE")
+    rows = supabase_request(
+        "GET",
+        "vip_user_limits",
+        params={
+            "select": "last_sent_at",
+            "user_id": f"eq.{user_id}"
+        }
+    )
 
-        row = con.execute(
-            "SELECT last_sent_at FROM vip_user_limits WHERE user_id=?",
-            (user_id,)
-        ).fetchone()
+    if rows:
+        last_sent_at = rows[0]["last_sent_at"]
 
-        if row and now - row[0] < VIP_COOLDOWN_SECONDS:
-            con.commit()
+        if now - last_sent_at < VIP_COOLDOWN_SECONDS:
             return None
 
-        con.execute(
-            """
-            INSERT OR REPLACE INTO vip_user_limits
-            (user_id, last_sent_at)
-            VALUES (?, ?)
-            """,
-            (user_id, now)
-        )
+    supabase_request(
+        "POST",
+        "vip_user_limits",
+        data={
+            "user_id": user_id,
+            "last_sent_at": now
+        }
+    )
 
-        con.commit()
-        return now
-
-    except Exception:
-        con.rollback()
-        logger.exception("VIP LIMIT DATABASE ERROR")
-        raise
-
-    finally:
-        con.close()
+    return now
 
 
 def release_vip_slot(user_id, claim_time):
-    con = db()
-    con.execute(
-        """
-        DELETE FROM vip_user_limits
-        WHERE user_id=? AND last_sent_at=?
-        """,
-        (user_id, claim_time)
+    supabase_request(
+        "DELETE",
+        "vip_user_limits",
+        params={
+            "user_id": f"eq.{user_id}",
+            "last_sent_at": f"eq.{claim_time}"
+        }
     )
-    con.commit()
-    con.close()
 
 
 # ================= VIP MESSAGE DELETE =================
@@ -256,44 +317,42 @@ def release_vip_slot(user_id, claim_time):
 def save_vip_message(chat_id, message_id):
     delete_at = int(time.time()) + VIP_DELETE_SECONDS
 
-    con = db()
-    con.execute(
-        """
-        INSERT OR REPLACE INTO vip_messages
-        (chat_id, message_id, delete_at)
-        VALUES (?, ?, ?)
-        """,
-        (chat_id, message_id, delete_at)
+    supabase_request(
+        "POST",
+        "vip_messages",
+        data={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "delete_at": delete_at
+        }
     )
-    con.commit()
-    con.close()
 
 
 def get_due_vip_messages():
-    con = db()
-    rows = con.execute(
-        """
-        SELECT chat_id, message_id
-        FROM vip_messages
-        WHERE delete_at <= ?
-        """,
-        (int(time.time()),)
-    ).fetchall()
-    con.close()
-    return rows
+    rows = supabase_request(
+        "GET",
+        "vip_messages",
+        params={
+            "select": "chat_id,message_id",
+            "delete_at": f"lte.{int(time.time())}"
+        }
+    )
+
+    return [
+        (row["chat_id"], row["message_id"])
+        for row in rows
+    ]
 
 
 def remove_vip_message(chat_id, message_id):
-    con = db()
-    con.execute(
-        """
-        DELETE FROM vip_messages
-        WHERE chat_id=? AND message_id=?
-        """,
-        (chat_id, message_id)
+    supabase_request(
+        "DELETE",
+        "vip_messages",
+        params={
+            "chat_id": f"eq.{chat_id}",
+            "message_id": f"eq.{message_id}"
+        }
     )
-    con.commit()
-    con.close()
 
 
 # ================= DELETE WORKER =================
@@ -721,7 +780,15 @@ def main():
             "BOT_TOKEN Render Environmentನಲ್ಲಿ ಹಾಕಿ."
         )
 
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError(
+            "SUPABASE_URL ಮತ್ತು SUPABASE_SERVICE_ROLE_KEY "
+            "Render Environmentನಲ್ಲಿ ಹಾಕಿ."
+        )
+
     init_db()
+
+    migrate_old_sqlite_data()
 
     web_thread = threading.Thread(
         target=start_web_server,
