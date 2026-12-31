@@ -80,6 +80,7 @@ def start_web_server():
 # ================= SUPABASE DATABASE =================
 
 def supabase_request(method, table, params=None, data=None):
+
     if not SUPABASE_URL or not SUPABASE_KEY:
         raise RuntimeError(
             "SUPABASE_URL ಅಥವಾ SUPABASE_SERVICE_ROLE_KEY Render Environmentನಲ್ಲಿ ಇಲ್ಲ."
@@ -112,6 +113,7 @@ def supabase_request(method, table, params=None, data=None):
 
 
 def init_db():
+
     supabase_request(
         "GET",
         "users",
@@ -124,6 +126,7 @@ def init_db():
 # ================= OLD SQLITE DATA MIGRATION =================
 
 def migrate_old_sqlite_data():
+
     if not os.path.exists(DB_FILE):
         logger.info("OLD SQLITE DATABASE NOT FOUND. SKIPPING MIGRATION.")
         return
@@ -138,7 +141,15 @@ def migrate_old_sqlite_data():
             "start_messages"
         ]
 
+        conflict_keys = {
+            "users": "user_id",
+            "vip_user_limits": "user_id",
+            "start_messages": "chat_id",
+            "vip_messages": "chat_id"
+        }
+
         for table in tables:
+
             try:
                 rows = con.execute(
                     f"SELECT * FROM {table}"
@@ -159,9 +170,30 @@ def migrate_old_sqlite_data():
                     for row in rows
                 ]
 
+                # One record per user/chat
+                if table in ("start_messages", "vip_messages"):
+
+                    unique_records = {}
+
+                    for record in records:
+                        chat_id = record["chat_id"]
+
+                        old = unique_records.get(chat_id)
+
+                        if (
+                            old is None
+                            or record["delete_at"] >= old["delete_at"]
+                        ):
+                            unique_records[chat_id] = record
+
+                    records = list(unique_records.values())
+
                 supabase_request(
                     "POST",
                     table,
+                    params={
+                        "on_conflict": conflict_keys[table]
+                    },
                     data=records
                 )
 
@@ -183,19 +215,21 @@ def migrate_old_sqlite_data():
         logger.info("OLD SQLITE DATA MIGRATION COMPLETED")
 
     except Exception:
-        logger.exception("OLD SQLITE MIGRATION ERROR")
+        logger.exception("OLD SQLITE DATA MIGRATION ERROR")
         raise
 
 
 # ================= USER DATABASE =================
 
 def save_user(user):
+
     if not user or user.is_bot:
         return
 
     supabase_request(
         "POST",
         "users",
+        params={"on_conflict": "user_id"},
         data={
             "user_id": user.id,
             "first_name": user.first_name or ""
@@ -204,6 +238,7 @@ def save_user(user):
 
 
 def get_user_ids():
+
     rows = supabase_request(
         "GET",
         "users",
@@ -214,6 +249,7 @@ def get_user_ids():
 
 
 def user_count():
+
     rows = supabase_request(
         "GET",
         "users",
@@ -223,14 +259,79 @@ def user_count():
     return len(rows)
 
 
+# ================= EXISTING MESSAGE LOOKUP =================
+
+def get_existing_message(table, chat_id):
+
+    rows = supabase_request(
+        "GET",
+        table,
+        params={
+            "select": "chat_id,message_id",
+            "chat_id": f"eq.{chat_id}",
+            "limit": "1"
+        }
+    )
+
+    if rows:
+        return rows[0]["message_id"]
+
+    return None
+
+
+async def delete_previous_message(
+    bot,
+    table,
+    chat_id,
+    remove_function,
+    message_type
+):
+
+    old_message_id = get_existing_message(
+        table,
+        chat_id
+    )
+
+    if old_message_id is None:
+        return
+
+    try:
+        await bot.delete_message(
+            chat_id=chat_id,
+            message_id=old_message_id
+        )
+
+        logger.info(
+            "PREVIOUS %s MESSAGE DELETED: %s | %s",
+            message_type,
+            chat_id,
+            old_message_id
+        )
+
+    except TelegramError:
+        logger.warning(
+            "PREVIOUS %s MESSAGE DELETE FAILED: %s | %s",
+            message_type,
+            chat_id,
+            old_message_id
+        )
+
+    remove_function(
+        chat_id,
+        old_message_id
+    )
+
+
 # ================= START MESSAGE DELETE =================
 
 def save_start_message(chat_id, message_id):
+
     delete_at = int(time.time()) + START_DELETE_SECONDS
 
     supabase_request(
         "POST",
         "start_messages",
+        params={"on_conflict": "chat_id"},
         data={
             "chat_id": chat_id,
             "message_id": message_id,
@@ -240,6 +341,7 @@ def save_start_message(chat_id, message_id):
 
 
 def get_due_start_messages():
+
     rows = supabase_request(
         "GET",
         "start_messages",
@@ -256,6 +358,7 @@ def get_due_start_messages():
 
 
 def remove_start_message(chat_id, message_id):
+
     supabase_request(
         "DELETE",
         "start_messages",
@@ -269,6 +372,7 @@ def remove_start_message(chat_id, message_id):
 # ================= VIP 5 HOUR LIMIT =================
 
 def claim_vip_slot(user_id):
+
     now = int(time.time())
 
     result = supabase_request(
@@ -288,6 +392,7 @@ def claim_vip_slot(user_id):
 
 
 def release_vip_slot(user_id, claim_time):
+
     supabase_request(
         "DELETE",
         "vip_user_limits",
@@ -301,11 +406,13 @@ def release_vip_slot(user_id, claim_time):
 # ================= VIP MESSAGE DELETE =================
 
 def save_vip_message(chat_id, message_id):
+
     delete_at = int(time.time()) + VIP_DELETE_SECONDS
 
     supabase_request(
         "POST",
         "vip_messages",
+        params={"on_conflict": "chat_id"},
         data={
             "chat_id": chat_id,
             "message_id": message_id,
@@ -315,6 +422,7 @@ def save_vip_message(chat_id, message_id):
 
 
 def get_due_vip_messages():
+
     rows = supabase_request(
         "GET",
         "vip_messages",
@@ -331,6 +439,7 @@ def get_due_vip_messages():
 
 
 def remove_vip_message(chat_id, message_id):
+
     supabase_request(
         "DELETE",
         "vip_messages",
@@ -344,20 +453,26 @@ def remove_vip_message(chat_id, message_id):
 # ================= DELETE WORKER =================
 
 async def vip_delete_worker(application):
+
     logger.info("MESSAGE DELETE WORKER STARTED")
 
     while True:
+
         try:
             due_start_messages = get_due_start_messages()
 
             for chat_id, message_id in due_start_messages:
+
                 try:
                     await application.bot.delete_message(
                         chat_id=chat_id,
                         message_id=message_id
                     )
 
-                    remove_start_message(chat_id, message_id)
+                    remove_start_message(
+                        chat_id,
+                        message_id
+                    )
 
                     logger.info(
                         "START MESSAGE DELETED: %s | %s",
@@ -378,13 +493,17 @@ async def vip_delete_worker(application):
             due_vip_messages = get_due_vip_messages()
 
             for chat_id, message_id in due_vip_messages:
+
                 try:
                     await application.bot.delete_message(
                         chat_id=chat_id,
                         message_id=message_id
                     )
 
-                    remove_vip_message(chat_id, message_id)
+                    remove_vip_message(
+                        chat_id,
+                        message_id
+                    )
 
                     logger.info(
                         "VIP PERSONAL MESSAGE DELETED: %s | %s",
@@ -414,6 +533,7 @@ async def vip_delete_worker(application):
 # ================= WORKER LIFECYCLE =================
 
 async def post_init(application):
+
     global VIP_TASK
 
     VIP_TASK = asyncio.create_task(
@@ -424,6 +544,7 @@ async def post_init(application):
 
 
 async def post_stop(application):
+
     global VIP_TASK
 
     if VIP_TASK:
@@ -442,6 +563,7 @@ async def post_stop(application):
 # ================= ERROR HANDLER =================
 
 async def error_handler(update, context):
+
     error = context.error
 
     logger.error(
@@ -458,6 +580,7 @@ async def error_handler(update, context):
 # ================= ADMIN CHECK =================
 
 async def is_admin(update, context):
+
     user = update.effective_user
     chat = update.effective_chat
 
@@ -468,10 +591,13 @@ async def is_admin(update, context):
         return True
 
     if chat and chat.type in ("group", "supergroup"):
+
         try:
             member = await context.bot.get_chat_member(
-                chat.id, user.id
+                chat.id,
+                user.id
             )
+
             return member.status in ("administrator", "creator")
 
         except TelegramError:
@@ -493,6 +619,7 @@ COMMAND_TEXT = """
 # ================= START COMMAND =================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     user = update.effective_user
 
     if not user:
@@ -506,6 +633,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
+
+        # Delete previous tracked start message
+        await delete_previous_message(
+            context.bot,
+            "start_messages",
+            user.id,
+            remove_start_message,
+            "START"
+        )
+
         sent = await context.bot.send_message(
             chat_id=user.id,
             text=(
@@ -534,14 +671,17 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     await update.message.reply_text(COMMAND_TEXT)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     await update.message.reply_text(COMMAND_TEXT)
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     if not await is_admin(update, context):
         return
 
@@ -553,6 +693,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     if not await is_admin(update, context):
         return
 
@@ -562,6 +703,7 @@ async def users(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     if not await is_admin(update, context):
         return
 
@@ -581,6 +723,7 @@ async def members(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     if not await is_admin(update, context):
         return
 
@@ -594,6 +737,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         count = await context.bot.get_chat_member_count(
             update.effective_chat.id
         )
+
         text += f"\n👨‍👩‍👧‍👦 Group Members: {count}"
 
     except TelegramError:
@@ -605,6 +749,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ================= ALL PRIVATE CHANNELS AUTO ACCEPT =================
 
 async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     request = update.chat_join_request
 
     if not request:
@@ -647,6 +792,16 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
         try:
+
+            # Delete previous tracked VIP message
+            await delete_previous_message(
+                context.bot,
+                "vip_messages",
+                request.user_chat_id,
+                remove_vip_message,
+                "VIP"
+            )
+
             sent_vip = await context.bot.send_message(
                 chat_id=request.user_chat_id,
                 text=vip_message,
@@ -667,7 +822,11 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         except TelegramError:
-            release_vip_slot(user.id, claim_time)
+
+            release_vip_slot(
+                user.id,
+                claim_time
+            )
 
             logger.warning(
                 "Approved user %s, but personal message failed. "
@@ -676,6 +835,7 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     else:
+
         logger.info(
             "VIP MESSAGE SKIPPED: User %s already received VIP message "
             "within the last 5 hours.",
@@ -685,6 +845,7 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ================= AUTO APPROVE =================
 
     try:
+
         await context.bot.approve_chat_join_request(
             chat_id=channel.id,
             user_id=user.id
@@ -698,6 +859,7 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     except TelegramError:
+
         logger.exception(
             "Auto approval failed: Channel %s",
             channel.id
@@ -707,27 +869,34 @@ async def join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ================= BROADCAST =================
 
 async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     if not await is_admin(update, context):
+
         await update.message.reply_text(
             "❌ Admin ಮಾತ್ರ Broadcast ಮಾಡಬಹುದು."
         )
+
         return
 
     message_text = " ".join(context.args).strip()
 
     if not message_text:
+
         await update.message.reply_text(
             "ಮೆಸೇಜ್ ಕಳುಹಿಸುವ ವಿಧಾನ:\n\n"
             "/broadcast ನಮಸ್ಕಾರ ಎಲ್ಲರಿಗೂ ❤️"
         )
+
         return
 
     ids = get_user_ids()
 
     if not ids:
+
         await update.message.reply_text(
             "❌ Bot Users ಯಾರೂ ಇಲ್ಲ. ಮೊದಲು /start ಮಾಡಬೇಕು."
         )
+
         return
 
     sent_count = 0
@@ -739,14 +908,18 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     for user_id in ids:
+
         try:
+
             await context.bot.send_message(
                 chat_id=user_id,
                 text=message_text
             )
+
             sent_count += 1
 
         except TelegramError:
+
             failed_count += 1
 
         await asyncio.sleep(0.05)
@@ -762,6 +935,7 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ================= MAIN BOT =================
 
 def main():
+
     if not TOKEN:
         raise RuntimeError(
             "BOT_TOKEN Render Environmentನಲ್ಲಿ ಹಾಕಿ."
